@@ -51,8 +51,7 @@ Cần Thơ|https://vtvgo.vn/channel/truyen-hinh-can-tho-1
 Vĩnh Long 1|https://vtvgo.vn/channel/truyen-hinh-vinh-long-1
 HTV9|https://vtvgo.vn/channel/truyen-hinh-htv9
 Quảng Ngãi 1|https://vtvgo.vn/channel/truyen-hinh-quang-ngai-1
-Quảng Ngãi 2|https://quangngaitv.vn
-Quảng Ngãi 3|https://live.mediatech.vn/live/285aaa79b4b265a457d81bb72bc32e2c114/playlist.m3u8
+Quảng Ngãi 2|https://live.mediatech.vn/live/285aaa79b4b265a457d81bb72bc32e2c114/playlist.m3u8
 Sơn La|https://vtvgo.vn/channel/truyen-hinh-son-la
 Tuyên Quang|https://vtvgo.vn/channel/truyen-hinh-tuyen-quang
 Gia Lai|https://vtvgo.vn/channel/truyen-hinh-gia-lai
