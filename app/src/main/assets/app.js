@@ -1,0 +1,920 @@
+(function () {
+  'use strict';
+
+  // Android: file nằm ở thư mục riêng của app, đường dẫn do phần Java cung cấp
+  var BRIDGE = window.AndroidBridge || null;
+  function channelPath() { try { return BRIDGE.getPath(); } catch (e) { return ''; } }
+  var API = 'https://api.vtvdigital.org/live-channel/v21.0/playback/source';
+  var COLS = 4;
+  var CELL_H = 130;
+  var TOP0 = 10;      // lề trên của lưới kênh
+  var VIEW_H = 610;   // chiều cao vùng lưới
+  var TOP_TO_COL = [0, 1, 3];     // ô trên cùng -> cột của lưới khi bấm xuống
+  var COL_TO_TOP = [0, 1, 1, 2];  // cột của lưới -> ô trên cùng khi bấm lên
+
+  var zone = 'grid';  // 'top' = hàng ô Cài đặt / Ứng dụng / Ứng dụng nhanh, 'grid' = lưới kênh
+  var topSel = 0;
+  var enterDownAt = 0;
+  var enterLong = false;
+
+  var channels = [];
+  var sel = 0;
+  var playing = false;
+  var playIdx = -1;
+  var playToken = 0;
+  var lastPlayAt = 0;
+  var osdTimer = null;
+  var msgTimer = null;
+  var startedAt = new Date().getTime();
+  var userTouched = false;   // người dùng đã bấm phím / chạm màn hình kể từ lúc app chạy chưa
+  var lastText = '';         // nội dung channels.txt đã dùng gần nhất
+  var boot = { active: false, phase: 'wait', timer: null, tries: 0 };  // phase: 'wait' = chờ mạng, 'play' = đã ra lệnh phát
+
+  var $ = function (id) { return document.getElementById(id); };
+  var gridEl = $('grid');
+  var video = $('video');
+  // Phát bằng ExoPlayer (Java) nếu có; không có (hoặc khởi tạo lỗi) thì dùng thẻ <video> của WebView
+  var NATIVE = false;
+  try { NATIVE = !!(BRIDGE.hasNativePlayer && BRIDGE.hasNativePlayer()); } catch (e) { NATIVE = false; }
+  var curSrc = '';
+  function setNativeLook(on) { document.documentElement.className = on ? 'nv' : ''; }
+
+  // ---------- localStorage an toàn ----------
+  function lsGet(k) { try { return window.localStorage.getItem(k); } catch (e) { return null; } }
+  function lsSet(k, v) { try { window.localStorage.setItem(k, v); } catch (e) {} }
+
+  function uuid() {
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
+      var r = Math.random() * 16 | 0;
+      return (c === 'x' ? r : (r & 3 | 8)).toString(16);
+    });
+  }
+  var deviceId = lsGet('vtv_device_id');
+  if (!deviceId) { deviceId = uuid(); lsSet('vtv_device_id', deviceId); }
+
+  var nameCache = {};
+  try { nameCache = JSON.parse(lsGet('vtv_names') || '{}') || {}; } catch (e) { nameCache = {}; }
+
+  // ---------- Phân tích file ----------
+  var RE_VTVGO = /vtvgo\.vn\/channel\/([A-Za-z0-9_-]+)/i;
+
+  function cleanName(s) {
+    s = (s || '').replace(/[\[\]\(\)]/g, ' ').replace(/[|,;:\-–—]+\s*$/, '').replace(/^\s*[|,;:\-–—]+/, '').trim();
+    if (/vtv\s*go|vtvgo|trực tiếp/i.test(s)) return null; // tiêu đề trang, không phải tên kênh
+    return s || null;
+  }
+
+  function parse(text) {
+    var out = [];
+    var lines = text.replace(/\r/g, '').split('\n');
+    var pendingName = null;
+    for (var i = 0; i < lines.length; i++) {
+      var l = lines[i].replace(/^﻿/, '').trim();
+      if (!l || l.charAt(0) === ';') continue;
+      if (l.indexOf('#EXTINF') === 0) {
+        var c = l.lastIndexOf(',');
+        pendingName = c >= 0 ? cleanName(l.substring(c + 1)) : null;
+        continue;
+      }
+      if (l.charAt(0) === '#') continue;
+      var m = l.match(/https?:\/\/[^\s)\]"']+/i);
+      if (!m) continue;
+      var url = m[0];
+      var name = cleanName(l.substring(0, m.index)) || pendingName;
+      pendingName = null;
+      var g = url.match(RE_VTVGO);
+      var ch = { name: name, url: url, vtvgoId: g ? g[1] : null };
+      if (!ch.name) {
+        ch.name = (ch.vtvgoId && nameCache[ch.vtvgoId]) || (ch.vtvgoId ? 'Kênh ' + ch.vtvgoId : 'Kênh ' + (out.length + 1));
+        ch.autoName = !!ch.vtvgoId && !nameCache[ch.vtvgoId];
+      }
+      out.push(ch);
+    }
+    return out;
+  }
+
+  var MAX_H = 0; // 0 = tự động (không giới hạn); đặt dòng #quality=480 trong channels.txt để giới hạn chiều cao video
+
+  // cb(list, reason)
+  function loadChannels(cb) {
+    var text = '';
+    try { text = BRIDGE.readChannels(); } catch (e) { text = ''; }
+    if (!text) { cb([], 'không đọc được file hoặc file trống'); return; }
+    lastText = text;
+    var q = text.match(/^\s*#\s*quality\s*=\s*(\d{3,4})/mi);
+    MAX_H = q ? parseInt(q[1], 10) : 0;
+    var list = parse(text);
+    if (!list.length) { cb([], 'file không có link nào'); return; }
+    cb(list, null);
+  }
+
+  // ---------- Gọi API vtvgo ----------
+  // Ưu tiên gọi qua phía Java (không phụ thuộc quy tắc CORS/phiên bản WebView); nếu không được thì thử lại bằng XHR trong WebView.
+  // cb(err, {sources:[url,...], name:string})
+
+  // Đọc phản hồi JSON của API -> {err} hoặc {data}
+  function parseSources(status, text) {
+    if (status !== 200) return { err: 'API trả về mã ' + status };
+    var j;
+    try { j = JSON.parse(text); } catch (e) { return { err: 'Phản hồi API không đọc được' }; }
+    var urls = [];
+    var modes = (j && j.data && j.data.sourceModes) || [];
+    for (var a = 0; a < modes.length; a++) {
+      var ms = modes[a].multiSource || [];
+      for (var b = 0; b < ms.length; b++) {
+        var s = ms[b];
+        if (s.drmTypeID && s.drmTypeID !== 'none') continue;
+        if (s.manifestType && s.manifestType !== 'hls') continue;
+        var src = s.sources || [];
+        for (var c = 0; c < src.length; c++) {
+          if (src[c].url && urls.indexOf(src[c].url) < 0) urls.push(src[c].url);
+        }
+      }
+    }
+    if (!urls.length) return { err: 'API không trả về nguồn phát nào cho kênh này' };
+    return { data: { sources: urls, name: (j.data && j.data.channelName) || null } };
+  }
+
+  function apiBody(id) {
+    return JSON.stringify({ channelId: String(id), platform: 'webPC', deviceId: deviceId });
+  }
+
+  // Gọi bằng XHR trong WebView. cb(status, text, errMsg)
+  function xhrCall(id, cb) {
+    var x = new XMLHttpRequest();
+    var done = false;
+    function finish(st, tx, er) { if (!done) { done = true; cb(st, tx, er); } }
+    try {
+      x.open('POST', API, true);
+      x.setRequestHeader('Content-Type', 'application/json');
+      x.timeout = 12000;
+      x.ontimeout = function () { finish(0, '', 'quá thời gian chờ'); };
+      x.onerror = function () { finish(0, '', 'không gọi được (mạng hoặc bị chặn)'); };
+      x.onreadystatechange = function () {
+        if (x.readyState !== 4) return;
+        finish(x.status, x.responseText, x.status ? '' : 'WebView không nhận được phản hồi (mã 0)');
+      };
+      x.send(apiBody(id));
+    } catch (e) { finish(0, '', 'lỗi ' + e); }
+  }
+
+  // Gọi qua Java. cb(status, text, errMsg); không có cầu nối thì trả status -1
+  var apiCbs = {};
+  var apiSeq = 0;
+  window.nativeApiResult = function (token, status, text, err) {
+    var f = apiCbs[token];
+    if (!f) return;
+    delete apiCbs[token];
+    f(status, text, err);
+  };
+  function nativeCall(id, cb) {
+    if (!BRIDGE || typeof BRIDGE.apiPost !== 'function') { cb(-1, '', 'không có cầu nối Java'); return; }
+    var token = 'a' + (++apiSeq);
+    apiCbs[token] = cb;
+    try { BRIDGE.apiPost(token, API, apiBody(id)); }
+    catch (e) { delete apiCbs[token]; cb(-1, '', 'lỗi cầu nối: ' + e); }
+  }
+
+  function fetchSources(id, cb) {
+    var done = false;
+    function finish(err, data) { if (!done) { done = true; cb(err, data); } }
+    nativeCall(id, function (st1, tx1, er1) {
+      var r1 = st1 > 0 ? parseSources(st1, tx1) : { err: 'Java: ' + er1 };
+      if (r1.data) { finish(null, r1.data); return; }
+      // Java không thành công: thử lại bằng WebView
+      xhrCall(id, function (st2, tx2, er2) {
+        var r2 = st2 > 0 ? parseSources(st2, tx2) : { err: 'WebView: ' + er2 };
+        if (r2.data) { finish(null, r2.data); return; }
+        finish(r1.err + ' | ' + r2.err);
+      });
+    });
+  }
+
+  // ---------- Lưới ----------
+  var inner = document.createElement('div');
+  inner.id = 'gridInner';
+  gridEl.appendChild(inner);
+  var cellSpans = [];
+
+  function label(i) { return (i + 1) + '. ' + channels[i].name; }
+  function setLabel(i) { if (cellSpans[i]) cellSpans[i].textContent = label(i); }
+
+  var cellEls = [];
+  var shownSel = -1;
+  var shownTop = null;
+
+  function render() {
+    inner.innerHTML = '';
+    cellSpans = [];
+    cellEls = [];
+    shownSel = -1;
+    shownTop = null;
+    var frag = document.createDocumentFragment();
+    for (var i = 0; i < channels.length; i++) {
+      var d = document.createElement('div');
+      d.className = 'cell';
+      var s = document.createElement('span');
+      s.textContent = label(i);
+      d.appendChild(s);
+      frag.appendChild(d);
+      cellSpans.push(s);
+      cellEls.push(d);
+    }
+    inner.appendChild(frag);
+    scrollToSel();
+  }
+
+  // Chỉ cập nhật ô cũ/mới và chỉ cuộn khi hàng đầu thay đổi
+  function scrollToSel() {
+    if (cellEls[shownSel]) cellEls[shownSel].className = 'cell';
+    if (zone === 'grid' && cellEls[sel]) cellEls[sel].className = 'cell sel';
+    shownSel = sel;
+    var row = Math.floor(sel / COLS);
+    var firstRow = Math.max(0, row - 3);
+    var top = TOP0 - firstRow * CELL_H;
+    if (top !== shownTop) {
+      inner.style.top = top + 'px';
+      shownTop = top;
+    }
+  }
+
+  // ---------- Cảm ứng ----------
+  function cellIndexOf(el) {
+    while (el && el !== inner) {
+      if (el.className && String(el.className).indexOf('cell') === 0) return cellEls.indexOf(el);
+      el = el.parentNode;
+    }
+    return -1;
+  }
+
+  function minInnerTop() {
+    var rows = Math.ceil(channels.length / COLS);
+    return Math.min(TOP0, VIEW_H - 20 - rows * CELL_H);
+  }
+
+  var tStartY = 0, tStartTop = 0, tMoved = false, tTarget = null;
+
+  gridEl.addEventListener('touchstart', function (e) {
+    if (playing || !e.touches.length) return;
+    tStartY = e.touches[0].clientY;
+    tStartTop = (shownTop === null) ? TOP0 : shownTop;
+    tMoved = false;
+    tTarget = e.target;
+  }, false);
+
+  gridEl.addEventListener('touchmove', function (e) {
+    if (playing || !e.touches.length) return;
+    var dy = e.touches[0].clientY - tStartY;
+    if (!tMoved && Math.abs(dy) < 12) return;
+    tMoved = true;
+    var top = Math.max(minInnerTop(), Math.min(TOP0, tStartTop + dy));
+    inner.style.top = top + 'px';
+    shownTop = top;
+    e.preventDefault();
+  }, false);
+
+  gridEl.addEventListener('touchend', function (e) {
+    if (playing) return;
+    e.preventDefault(); // chặn "click" ảo sinh ra sau khi chạm
+    if (tMoved) return;
+    var i = cellIndexOf(tTarget);
+    if (i >= 0) play(i);
+  }, false);
+
+  function move(d) {
+    if (!channels.length) return;
+    var n = sel + d;
+    if (n < 0 || n >= channels.length) return;
+    sel = n;
+    scrollToSel();
+  }
+
+  // Lấy tên kênh thật cho các link không đặt tên (lần lượt, chạy nền)
+  function resolveNames() {
+    var q = [];
+    for (var i = 0; i < channels.length; i++) if (channels[i].autoName) q.push(i);
+    var fails = 0; // API lỗi liên tiếp 3 lần thì dừng, đỡ gọi vô ích cả chục kênh
+    (function step() {
+      if (!q.length) return;
+      if (playing) { setTimeout(step, 2000); return; }
+      var i = q.shift();
+      var ch = channels[i];
+      fetchSources(ch.vtvgoId, function (err, data) {
+        if (err) { if (++fails >= 3) return; } else { fails = 0; }
+        if (!err && data && data.name) {
+          ch.name = data.name;
+          nameCache[ch.vtvgoId] = data.name;
+          lsSet('vtv_names', JSON.stringify(nameCache));
+          setLabel(i);
+        }
+        setTimeout(step, 150);
+      });
+    })();
+  }
+
+  // ---------- Phát ----------
+  function showMsg(t, ms) {
+    $('msg').textContent = t || '';
+    clearTimeout(msgTimer);
+    if (t && ms) msgTimer = setTimeout(function () { $('msg').textContent = ''; }, ms);
+  }
+
+  function showOsd() {
+    var o = $('osd');
+    o.textContent = (playIdx + 1) + '. ' + channels[playIdx].name + '   (OK: về danh sách)';
+    o.style.display = 'block';
+    clearTimeout(osdTimer);
+    $('ctl').style.display = 'block';
+    osdTimer = setTimeout(hideOsd, 3500);
+  }
+
+  function hideOsd() {
+    $('osd').style.display = 'none';
+    $('ctl').style.display = 'none';
+  }
+
+  // ---------- Giới hạn chất lượng (HLS) ----------
+  function resolveUrl(base, ref) {
+    if (/^https?:\/\//i.test(ref)) return ref;
+    var m = base.match(/^(https?:\/\/[^\/?#]+)([^?#]*)/i);
+    if (!m) return ref;
+    if (ref.charAt(0) === '/') return m[1] + ref;
+    return m[1] + m[2].replace(/[^\/]*$/, '') + ref;
+  }
+
+  function pickVariant(text, base, maxH) {
+    var lines = text.replace(/\r/g, '').split('\n');
+    var vs = [];
+    for (var i = 0; i < lines.length; i++) {
+      var l = lines[i].trim();
+      if (l.indexOf('#EXT-X-STREAM-INF') !== 0) continue;
+      var bw = l.match(/BANDWIDTH=(\d+)/i);
+      var rs = l.match(/RESOLUTION=(\d+)x(\d+)/i);
+      var j = i + 1;
+      while (j < lines.length && (!lines[j].trim() || lines[j].trim().charAt(0) === '#')) j++;
+      if (j >= lines.length) break;
+      vs.push({ uri: lines[j].trim(), bw: bw ? parseInt(bw[1], 10) : 0, h: rs ? parseInt(rs[2], 10) : 0 });
+    }
+    if (vs.length < 2) return null; // không phải danh sách nhiều chất lượng
+    var cap = maxH * 3500; // ước lượng băng thông tối đa khi link không ghi độ phân giải
+    var best = null, lowest = vs[0];
+    for (var k = 0; k < vs.length; k++) {
+      var v = vs[k];
+      var ok = v.h ? (v.h <= maxH) : (v.bw && v.bw <= cap);
+      var key = v.h || v.bw;
+      var lowKey = lowest.h || lowest.bw;
+      if (key < lowKey) lowest = v;
+      if (ok && (!best || key > (best.h || best.bw))) best = v;
+    }
+    return resolveUrl(base, (best || lowest).uri);
+  }
+
+  var srcToken = 0;
+
+  function setVideoSrc(url) {
+    var t = ++srcToken;
+    if (!MAX_H || NATIVE) { applyVideoSrc(url); return; } // ExoPlayer tự giới hạn chất lượng
+    var x = new XMLHttpRequest();
+    var done = false;
+    function fin(u) { if (done) return; done = true; if (t === srcToken && playing) applyVideoSrc(u || url); }
+    try {
+      x.open('GET', url, true);
+      x.timeout = 6000;
+      x.ontimeout = function () { fin(null); };
+      x.onerror = function () { fin(null); };
+      x.onreadystatechange = function () {
+        if (x.readyState !== 4) return;
+        if (x.status !== 200) { fin(null); return; }
+        var u = null;
+        try { u = pickVariant(x.responseText || '', url, MAX_H); } catch (e) { u = null; }
+        fin(u);
+      };
+      x.send();
+    } catch (e) { fin(null); }
+  }
+
+  function applyVideoSrc(url) {
+    curSrc = url;
+    if (NATIVE) {
+      try {
+        setNativeLook(true);
+        BRIDGE.playVideo(url, MAX_H);
+        return;
+      } catch (e) { NATIVE = false; setNativeLook(false); }
+    }
+    try { video.pause(); } catch (e) {}
+    try { video.removeAttribute('src'); } catch (e) {}
+    video.src = url;
+    try { video.load(); } catch (e) {}
+    try {
+      var p = video.play();
+      if (p && p.catch) p.catch(function () {});
+    } catch (e) {}
+  }
+
+  // Lấy nguồn (nếu là link vtvgo) rồi phát. tryIdx: nguồn thứ mấy, refetched: đã lấy lại link chưa
+  function startChannel(i, tryIdx, refetched) {
+    var ch = channels[i];
+    var token = ++playToken;
+    if (!isOnline()) {
+      // Chưa có mạng (hoặc DNS chưa dùng được): không ra lệnh API sớm, chờ rồi mới làm
+      showMsg('Đang chờ kết nối mạng...', 0);
+      setTimeout(function () {
+        if (token === playToken && playing) startChannel(i, tryIdx, refetched);
+      }, 1500);
+      return;
+    }
+    showMsg(ch.vtvgoId ? 'Đang lấy luồng...' : 'Đang tải...', 0);
+
+    function go(sources) {
+      if (token !== playToken || !playing) return;
+      ch.sources = sources;
+      ch.srcIdx = tryIdx < sources.length ? tryIdx : 0;
+      ch.refetched = refetched;
+      setVideoSrc(sources[ch.srcIdx]);
+    }
+
+    if (!ch.vtvgoId) { go([ch.url]); return; }
+
+    fetchSources(ch.vtvgoId, function (err, data) {
+      if (token !== playToken || !playing) return;
+      if (err) {
+        ch.lastErr = err;
+        if (bootRetry(i, 'Chưa lấy được luồng (' + err + ')')) return;
+        showMsg(err + '. Bấm Back để quay lại, hoặc ▲▼ đổi kênh.', 0);
+        return;
+      }
+      if (data.name && ch.autoName) {
+        ch.name = data.name;
+        nameCache[ch.vtvgoId] = data.name;
+        lsSet('vtv_names', JSON.stringify(nameCache));
+        setLabel(i);
+        showOsd();
+      }
+      go(data.sources);
+    });
+  }
+
+  function play(i) {
+    if (i < 0 || i >= channels.length) return;
+    playIdx = i;
+    sel = i;
+    playing = true;
+    saveLast(i);
+    lastPlayAt = new Date().getTime();
+    $('gridView').style.display = 'none';
+    $('playerView').style.display = 'block';
+    showOsd();
+    startChannel(i, 0, false);
+  }
+
+  function stop() {
+    playToken++;
+    // Đổi giao diện trước, dọn video sau (và bọc try/catch) để lỗi của trình phát không chặn việc quay lại lưới
+    playing = false;
+    $('playerView').style.display = 'none';
+    $('gridView').style.display = 'block';
+    zone = 'grid';
+    updateTop();
+    hideOsd();
+    showMsg('', 0);
+    try { scrollToSel(); } catch (e) {}
+    try { video.pause(); } catch (e) {}
+    try { video.removeAttribute('src'); } catch (e) {}
+    try { video.load(); } catch (e) {}
+    if (NATIVE) { try { BRIDGE.stopVideo(); } catch (e) {} setNativeLook(false); }
+  }
+
+  function zap(d) {
+    if (!channels.length) return;
+    play((playIdx + d + channels.length) % channels.length);
+  }
+
+  function onVideoPlaying() { showMsg('', 0); cancelBoot(); }
+  function onVideoWaiting() { if (playing) showMsg('Đang đệm...', 0); }
+  function onVideoError(detail) {
+    if (!playing || playIdx < 0) return;
+    var why = detail ? ' [' + detail + ']' : '';
+    var ch = channels[playIdx];
+    if (!ch.sources) return;
+    // 1) link vtvgo: token có thể hết hạn -> xin link mới 1 lần
+    if (ch.vtvgoId && !ch.refetched) {
+      showMsg('Lỗi phát, đang lấy luồng mới...', 0);
+      startChannel(playIdx, ch.srcIdx || 0, true);
+      return;
+    }
+    // 2) thử nguồn dự phòng tiếp theo
+    if (ch.srcIdx + 1 < ch.sources.length) {
+      ch.srcIdx++;
+      showMsg('Nguồn lỗi, đổi sang nguồn ' + (ch.srcIdx + 1) + '/' + ch.sources.length + '...' + why, 0);
+      setVideoSrc(ch.sources[ch.srcIdx]);
+      return;
+    }
+    if (bootRetry(playIdx, 'Chưa phát được kênh' + why)) return;
+    showMsg('Không phát được kênh này' + why + '. Bấm Back để quay lại, ▲▼ để đổi kênh.', 0);
+  }
+  video.addEventListener('playing', onVideoPlaying);
+  video.addEventListener('waiting', onVideoWaiting);
+  video.addEventListener('error', function () { if (!NATIVE) onVideoError(''); });
+
+  // Sự kiện từ ExoPlayer (Java gọi sang)
+  window.nativeVideo = function (type, detail) {
+    if (!playing) return;
+    if (type === 'playing') onVideoPlaying();
+    else if (type === 'waiting') onVideoWaiting();
+    else if (type === 'error') onVideoError(detail);
+    else if (type === 'fatal') {
+      // ExoPlayer không khởi tạo được: quay về thẻ <video> và phát lại link hiện tại
+      NATIVE = false;
+      setNativeLook(false);
+      if (curSrc) applyVideoSrc(curSrc);
+    }
+  };
+
+  // ---------- Hàng ô trên cùng: Cài đặt / Ứng dụng / Ứng dụng nhanh ----------
+  var tiles = [$('tSettings'), $('tApps'), $('tQuick')];
+  var ICON_STAR = '<svg viewBox="0 0 24 24"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>';
+  var ICON_PLUS = '<svg viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>';
+  var hasQuick = false;
+
+  function updateTop() {
+    for (var i = 0; i < tiles.length; i++) {
+      tiles[i].className = 'tile' + (zone === 'top' && topSel === i ? ' sel' : '');
+    }
+  }
+
+  function refreshQuick() {
+    var info = null;
+    try { var t = BRIDGE.getQuickApp(); if (t) info = JSON.parse(t); } catch (e) { info = null; }
+    hasQuick = !!info;
+    if (info) {
+      var ico = '';
+      try { ico = BRIDGE.getQuickIcon(); } catch (e) { ico = ''; }
+      $('qIcon').innerHTML = (ico && ico.indexOf('data:image/') === 0) ? '<img src="' + ico + '">' : ICON_STAR;
+      $('qLabel').textContent = info.label || 'Ứng dụng nhanh';
+    } else {
+      $('qIcon').innerHTML = ICON_PLUS;
+      $('qLabel').textContent = 'Chọn ứng dụng nhanh';
+    }
+  }
+
+  function pickQuick() { try { BRIDGE.pickQuick(); } catch (e) {} }
+
+  function activateTop(i) {
+    try {
+      if (i === 0) BRIDGE.openSettings();
+      else if (i === 1) BRIDGE.openApps();
+      else if (hasQuick) BRIDGE.launchQuick();
+      else BRIDGE.pickQuick();
+    } catch (e) {}
+  }
+
+  // Chạm / chuột vào ô; chạm giữ ô "Ứng dụng nhanh" để chọn lại ứng dụng
+  var qTimer = null, qLong = false;
+  (function () {
+    for (var n = 0; n < tiles.length; n++) {
+      (function (i) {
+        tiles[i].addEventListener('click', function () {
+          if (playing) return;
+          if (i === 2 && qLong) { qLong = false; return; }
+          zone = 'top'; topSel = i; updateTop(); scrollToSel();
+          activateTop(i);
+        }, false);
+      })(n);
+    }
+    var q = tiles[2];
+    q.addEventListener('touchstart', function () {
+      qLong = false;
+      clearTimeout(qTimer);
+      qTimer = setTimeout(function () { qLong = true; pickQuick(); }, 700);
+    }, false);
+    q.addEventListener('touchmove', function () { clearTimeout(qTimer); }, false);
+    q.addEventListener('touchend', function (e) {
+      clearTimeout(qTimer);
+      if (qLong) e.preventDefault(); // chặn click sau khi chạm giữ
+    }, false);
+  })();
+
+  // ---------- Khởi động box: chờ có mạng rồi mở kênh xem lần trước ----------
+  function isOnline() { try { return !!BRIDGE.isOnline(); } catch (e) { return true; } }
+  function isForeground() { try { return !!BRIDGE.isForeground(); } catch (e) { return true; } }
+
+  // Chạy cb một lần khi box đã có mạng (hỏi lại mỗi 2 giây)
+  function whenOnline(cb) {
+    (function w() { if (isOnline()) cb(); else setTimeout(w, 2000); })();
+  }
+
+  function bootMsg(t) {
+    var el = $('bootMsg');
+    if (!el) return;
+    el.textContent = t || '';
+    el.style.display = t ? 'block' : 'none';
+  }
+
+  // Dừng việc tự mở kênh (người dùng đã tự thao tác, kênh đã phát được, hoặc bỏ cuộc)
+  function cancelBoot() {
+    if (!boot.active) return;
+    boot.active = false;
+    clearTimeout(boot.timer);
+    bootMsg('');
+  }
+
+  function saveLast(i) {
+    var ch = channels[i];
+    if (!ch) return;
+    try { BRIDGE.setLast(ch.url); } catch (e) {}
+    lsSet('vtv_last', ch.url);
+  }
+
+  // Chỉ số kênh xem lần trước; chưa có (hoặc kênh đã bị xoá khỏi danh sách) thì dùng VTV1
+  function lastIndex() {
+    var u = '';
+    try { u = BRIDGE.getLast() || ''; } catch (e) { u = ''; }
+    if (!u) u = lsGet('vtv_last') || '';
+    if (u) {
+      for (var i = 0; i < channels.length; i++) if (channels[i].url === u) return i;
+    }
+    return homeIndex();
+  }
+
+  // Đọc lại channels.txt; có nội dung khác lần trước thì dựng lại danh sách
+  // (lúc box vừa khởi động bộ nhớ có thể chưa sẵn sàng nên lần đọc đầu có thể trống)
+  function reloadChannels() {
+    var t = '';
+    try { t = BRIDGE.readChannels() || ''; } catch (e) { t = ''; }
+    if (!t || t === lastText) return;
+    var q = t.match(/^\s*#\s*quality\s*=\s*(\d{3,4})/mi);
+    var list = parse(t);
+    if (!list.length) return;
+    lastText = t;
+    MAX_H = q ? parseInt(q[1], 10) : 0;
+    channels = list;
+    if (sel >= channels.length) sel = 0;
+    render();
+    whenOnline(resolveNames);
+  }
+
+  // Thử lại việc phát kênh i sau 3 giây nếu còn trong chế độ khởi động. Trả về true nếu đã hẹn thử lại.
+  function bootRetry(i, why) {
+    if (!boot.active) return false;
+    if (boot.tries >= 40) { cancelBoot(); return false; }
+    boot.tries++;
+    showMsg(why + '. Đang thử lại...', 0);
+    clearTimeout(boot.timer);
+    boot.timer = setTimeout(function () {
+      if (boot.active && playing && playIdx === i) startChannel(i, 0, false);
+    }, 3000);
+    return true;
+  }
+
+  function bootStep() {
+    clearTimeout(boot.timer);
+    if (!boot.active || boot.phase !== 'wait') return;
+    if (playing) { cancelBoot(); return; }   // người dùng đã tự chọn kênh
+    if (!isForeground()) { boot.timer = setTimeout(bootStep, 1500); return; }  // đang ở Cài đặt / ứng dụng khác
+    if (!channels.length) {
+      reloadChannels();
+      if (!channels.length) {
+        bootMsg('Chưa đọc được danh sách kênh, đang thử lại...');
+        boot.timer = setTimeout(bootStep, 2000);
+        return;
+      }
+    }
+    if (!isOnline()) {
+      bootMsg('Đang chờ kết nối mạng...');
+      boot.timer = setTimeout(bootStep, 1500);
+      return;
+    }
+    reloadChannels();
+    bootMsg('');
+    boot.phase = 'play';
+    play(lastIndex());
+  }
+
+  function startBoot() {
+    boot.active = true;
+    boot.phase = 'wait';
+    boot.tries = 0;
+    bootStep();
+  }
+
+  // ---------- Phím Home: phát VTV1 ----------
+  function homeIndex() {
+    for (var i = 0; i < channels.length; i++) {
+      if (/^vtv\s*1$/i.test(channels[i].name)) return i;
+    }
+    return 0;
+  }
+
+  function playHome() {
+    if (!channels.length) return;
+    cancelBoot();
+    numBuf = '';
+    showNum('', 0);
+    play(homeIndex());
+  }
+
+  // ---------- Phím điều khiển ----------
+  var lastBackAt = 0;
+  var numBuf = '';
+  var numTimer = null;
+  var numOsd = $('numOsd');
+
+  function now() { return new Date().getTime(); }
+  function isBack(k) { return k === 461 || k === 8 || k === 27 || k === 10009; }
+
+  function showNum(text, ms) {
+    numOsd.textContent = text;
+    numOsd.style.display = text ? 'block' : 'none';
+    clearTimeout(numTimer);
+    if (text && ms) numTimer = setTimeout(function () { numOsd.style.display = 'none'; }, ms);
+  }
+
+  function commitNum() {
+    clearTimeout(numTimer);
+    var n = parseInt(numBuf, 10);
+    numBuf = '';
+    if (n >= 1 && n <= channels.length) {
+      showNum('', 0);
+      play(n - 1);
+    } else {
+      showNum('Không có kênh ' + n, 1800);
+    }
+  }
+
+  function numKey(d) {
+    if (!channels.length) return;
+    if (numBuf.length >= 3) numBuf = '';
+    numBuf += d;
+    var n = parseInt(numBuf, 10);
+    if (n === 0) { numBuf = ''; return; }
+    showNum('Kênh ' + numBuf + '_', 0);
+    clearTimeout(numTimer);
+    // đủ chữ số (không thể có số lớn hơn) thì chuyển ngay, nếu không thì chờ thêm
+    if (n * 10 > channels.length || numBuf.length >= 3) commitNum();
+    else numTimer = setTimeout(commitNum, 1200);
+  }
+
+  function goBack() {
+    lastBackAt = now();
+    userTouched = true;
+    cancelBoot();
+    if (playing) { stop(); return; }
+    // Đang là launcher (màn hình Home) thì Back ở danh sách kênh không làm gì; chạy như app thường thì thoát
+    var isHome = false;
+    try { isHome = BRIDGE.isDefaultHome(); } catch (e) { isHome = false; }
+    if (isHome) return;
+    try { BRIDGE.exit(); } catch (e) { window.close(); }
+  }
+
+  function onKeyDown(e) {
+    var k = e.keyCode;
+    userTouched = true;
+    cancelBoot();
+    var digit = (k >= 48 && k <= 57) ? k - 48 : ((k >= 96 && k <= 105) ? k - 96 : -1);
+    if (digit >= 0) { numKey(digit); e.preventDefault(); return; }
+    if (isBack(k)) {
+      // vừa quay về lưới từ player (giữ phím/lặp phím) thì không thoát app
+      if (!playing && now() - lastBackAt < 800) { e.preventDefault(); return; }
+      goBack();
+      e.preventDefault();
+      return;
+    }
+    if (k === 13 && numBuf) { commitNum(); e.preventDefault(); return; }
+    if (playing) {
+      if (k === 38 || k === 33 || k === 427) { zap(1); e.preventDefault(); }
+      else if (k === 40 || k === 34 || k === 428) { zap(-1); e.preventDefault(); }
+      else if (k === 13) {
+        // OK khi đang xem: quay về lưới (bỏ qua nếu vừa mới bấm chọn kênh, tránh lặp phím)
+        if (now() - lastPlayAt > 600) stop();
+        e.preventDefault();
+      }
+      else if (k === 37 || k === 39) { showOsd(); e.preventDefault(); }
+      return;
+    }
+    if (zone === 'top') {
+      if (k === 37) { if (topSel > 0) topSel--; }
+      else if (k === 39) { if (topSel < tiles.length - 1) topSel++; }
+      else if (k === 40) {
+        if (channels.length) { zone = 'grid'; sel = Math.min(TOP_TO_COL[topSel], channels.length - 1); }
+      }
+      else if (k === 13) {
+        // Kích hoạt khi nhả phím (keyup); giữ OK ~0,7s trên ô "Ứng dụng nhanh" thì chọn lại ứng dụng
+        if (!e.repeat) { enterDownAt = now(); enterLong = false; }
+        else if (topSel === 2 && !enterLong && enterDownAt && now() - enterDownAt >= 700) {
+          enterLong = true;
+          pickQuick();
+        }
+      }
+      else if (k === 82) { pickQuick(); }
+      else return;
+      updateTop();
+      scrollToSel();
+      e.preventDefault();
+      return;
+    }
+    if (k === 37) move(-1);
+    else if (k === 39) move(1);
+    else if (k === 38) {
+      if (sel < COLS) { zone = 'top'; topSel = COL_TO_TOP[sel % COLS]; updateTop(); scrollToSel(); }
+      else move(-COLS);
+    }
+    else if (k === 40) move(COLS);
+    else if (k === 13) play(sel);
+    else if (k === 82) pickQuick();
+    else return;
+    e.preventDefault();
+  }
+
+  // Một số bản webOS chỉ gửi phím Back ở sự kiện keyup: dự phòng cho trường hợp đó (khi đang xem)
+  function onKeyUp(e) {
+    if (e.keyCode === 13 && enterDownAt) {
+      var wasLong = enterLong;
+      enterDownAt = 0;
+      enterLong = false;
+      if (!wasLong && !playing && zone === 'top') activateTop(topSel);
+      e.preventDefault();
+      return;
+    }
+    if (isBack(e.keyCode) && playing && now() - lastBackAt > 800) {
+      goBack();
+      e.preventDefault();
+    }
+  }
+
+  document.addEventListener('touchstart', function () { userTouched = true; cancelBoot(); }, true);
+
+  var pStartX = 0, pStartY = 0;
+  var playerEl = $('playerView');
+
+  playerEl.addEventListener('touchstart', function (e) {
+    if (!e.touches.length) return;
+    pStartX = e.touches[0].clientX;
+    pStartY = e.touches[0].clientY;
+  }, false);
+
+  playerEl.addEventListener('touchend', function (e) {
+    if (!playing || !e.changedTouches.length) return;
+    var t = e.target;
+    if (t && t.tagName === 'BUTTON') return; // để nút tự xử lý click
+    e.preventDefault();
+    var dx = e.changedTouches[0].clientX - pStartX;
+    var dy = e.changedTouches[0].clientY - pStartY;
+    if (Math.abs(dy) > 80 && Math.abs(dy) > Math.abs(dx)) {
+      zap(dy < 0 ? 1 : -1); // vuốt lên = kênh sau, vuốt xuống = kênh trước
+    } else if ($('ctl').style.display === 'block') {
+      hideOsd();
+    } else {
+      showOsd();
+    }
+  }, false);
+
+  $('bPrev').addEventListener('click', function () { if (playing) zap(-1); }, false);
+  $('bNext').addEventListener('click', function () { if (playing) zap(1); }, false);
+  $('bList').addEventListener('click', function () { if (playing) stop(); }, false);
+
+  window.nativeBack = function () {
+    if (!playing && now() - lastBackAt < 800) return;
+    goBack();
+  };
+  // Phím điều hướng do Java chuyển vào (down: true = nhấn, false = nhả)
+  window.nativeKey = function (down, k, rep) {
+    var ev = { keyCode: k, repeat: !!rep, preventDefault: function () {} };
+    if (down) onKeyDown(ev); else onKeyUp(ev);
+  };
+  window.nativeZap = function (d) { userTouched = true; cancelBoot(); if (playing) zap(d); };
+  // Bấm Home: phát VTV1. Riêng lúc box vừa khởi động, hệ thống có thể gửi lệnh Home nhiều lần:
+  // bỏ qua để không chen ngang việc chờ mạng và mở kênh xem lần trước.
+  window.nativeHome = function () {
+    if ((boot.active && boot.phase === 'wait') || (!userTouched && now() - startedAt < 30000)) return;
+    playHome();
+  };
+  // Quay lại từ màn hình khác (Cài đặt, danh sách ứng dụng...): cập nhật ô ứng dụng nhanh
+  window.nativeRefresh = function () {
+    enterDownAt = 0;
+    enterLong = false;
+    refreshQuick();
+    if (boot.active && boot.phase === 'wait') bootStep();
+    if (playing && !NATIVE) { try { var p = video.play(); if (p && p.catch) p.catch(function () {}); } catch (e) {} }
+  };
+
+  window.addEventListener('keydown', onKeyDown, true);
+  window.addEventListener('keyup', onKeyUp, true);
+
+  // ---------- Khởi động ----------
+  refreshQuick();
+  loadChannels(function (list, why) {
+    channels = list;
+    if (!list.length) {
+      zone = 'top';
+      updateTop();
+      inner.innerHTML = '<div style="font-size:24px;padding:30px;line-height:1.5">Không đọc được danh sách kênh.<br><br>' +
+        channelPath() + '<br>' + (why || '') + '</div>';
+    } else {
+      render();
+      whenOnline(resolveNames);   // chờ có mạng mới đi lấy tên kênh
+    }
+    // Mở app / bật box: chờ có mạng rồi tự mở kênh xem lần trước (chưa có thì VTV1); bấm phím bất kỳ để tự chọn
+    startBoot();
+  });
+})();
